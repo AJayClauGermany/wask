@@ -129,8 +129,10 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
+pub const VERBOSE: &str = "Sets $verbose to \"true\"";
+
 /// Every command gets `-v/--verbose` unless it defines those itself.
-fn effective_options(cmd: &Command) -> Vec<Opt> {
+pub fn effective_options(cmd: &Command) -> Vec<Opt> {
     let mut opts = cmd.options.clone();
     let taken = |o: &Opt| o.name == "verbose" || o.long.as_deref() == Some("verbose");
     if !opts.iter().any(taken) {
@@ -141,7 +143,7 @@ fn effective_options(cmd: &Command) -> Vec<Opt> {
             kind: Kind::Bool,
             choices: Vec::new(),
             required: false,
-            desc: "Sets $verbose to \"true\"".into(),
+            desc: VERBOSE.into(),
         });
     }
     opts
@@ -242,6 +244,8 @@ pub fn parse_invocation(cmd: &Command, tokens: &[String]) -> Result<Parsed, Stri
             None if arg.required => {
                 return Err(format!("missing required argument <{}>", arg.name));
             }
+            // mask sets these to nothing, which matters under `set -u`.
+            None if cmd.settings.mask_compat => vars.push((env_name(&arg.name), String::new())),
             None => {}
         }
     }
@@ -261,7 +265,7 @@ pub fn parse_invocation(cmd: &Command, tokens: &[String]) -> Result<Parsed, Stri
                 flag_label(opt)
             ));
         }
-        if !opt.choices.is_empty() && !opt.choices.contains(&value) {
+        if opt.kind != Kind::Bool && !opt.choices.is_empty() && !opt.choices.contains(&value) {
             return Err(format!(
                 "option `{}` must be one of: {} (got `{value}`)",
                 flag_label(opt),
@@ -269,6 +273,15 @@ pub fn parse_invocation(cmd: &Command, tokens: &[String]) -> Result<Parsed, Stri
             ));
         }
         vars.push((env_name(&opt.name), value));
+    }
+    if cmd.settings.mask_compat {
+        // mask keeps the dashes, for `process.env["dry-run"]`.
+        let names = cmd.args.iter().map(|a| &a.name);
+        for name in names.chain(opts.iter().map(|o| &o.name)) {
+            if let Some((_, value)) = vars.iter().find(|(k, _)| k != name && *k == env_name(name)) {
+                vars.push((name.clone(), value.clone()));
+            }
+        }
     }
     Ok(Parsed::Run(vars))
 }
@@ -282,10 +295,21 @@ fn arg_label(arg: &Arg) -> String {
     }
 }
 
+/// A command name as it has to be typed: maskfiles allow spaces and the like.
+fn shell_word(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_alphanumeric() || "_-.:".contains(c))
+    {
+        return name.to_string();
+    }
+    format!("'{}'", name.replace('\'', "'\\''"))
+}
+
 pub fn usage(path: &[&Command]) -> String {
     let mut out = String::from("wask");
     for cmd in path {
-        write!(out, " {}", cmd.name).unwrap();
+        write!(out, " {}", shell_word(&cmd.name)).unwrap();
     }
     let Some(cmd) = path.last() else {
         return out + " [OPTIONS] <COMMAND> [ARGS]";
@@ -344,7 +368,10 @@ pub const GLOBAL_OPTIONS: &[(&str, &str)] = &[
         "    --maskfile <path>",
         "Same, and treat the file as a maskfile",
     ),
-    ("    --introspect", "Print the command tree as JSON"),
+    (
+        "    --introspect[=mask]",
+        "Print the command tree as JSON (or in mask's format)",
+    ),
     (
         "    --render",
         "Print the markdown with `!` context commands expanded",
@@ -419,6 +446,13 @@ pub fn command_help(path: &[&Command]) -> String {
             .collect();
         opts.push(("-h, --help".into(), "Print help".into()));
         table(&mut out, "OPTIONS", &opts);
+        let requires: Vec<(String, String)> = cmd
+            .settings
+            .requires
+            .iter()
+            .map(|(tool, version)| (tool.clone(), version.clone()))
+            .collect();
+        table(&mut out, "REQUIRES", &requires);
     }
     table(&mut out, "COMMANDS", &command_rows(&cmd.subs));
     out

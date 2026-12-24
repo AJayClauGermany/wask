@@ -137,7 +137,6 @@ pub fn load(
             }
         }
     }
-    let settings = Rc::new(settings);
     let first_line = src.len() - body.len();
     let first_line = src[..first_line].matches('\n').count() + 1;
 
@@ -158,9 +157,31 @@ pub fn load(
         },
         prefix,
     };
-    let pick = |blocks: &[Block]| pick_block(blocks, &settings, maskfile);
+    settings.maskfile = maskfile;
+    let pick = |blocks: &[Block], settings: &Settings| pick_block(blocks, settings, maskfile);
 
-    let sections = scan(body, first_line);
+    let mut sections = scan(body, first_line, maskfile);
+    if maskfile {
+        // mask stops reading at a second title.
+        let mut below = false;
+        let end = sections.iter().position(|s| {
+            below |= s.level > 1;
+            s.level == 1 && below
+        });
+        for s in sections.drain(end.unwrap_or(sections.len())..) {
+            if let Some((name, _)) = mask_title(&s.title)
+                && pick(&s.blocks, &settings).script.is_some()
+            {
+                doc.near_misses.push(NearMiss {
+                    name,
+                    file: path.clone(),
+                    line: s.line,
+                    reason: "a maskfile ends at its second `#` title, and this is below it".into(),
+                });
+            }
+        }
+    }
+    let sections = sections;
     let h1 = sections.iter().find(|s| s.level == 1);
     doc.title = h1.map(|s| s.title.clone());
     if doc.description.is_none() {
@@ -194,20 +215,6 @@ pub fn load(
         }
     };
 
-    struct Node {
-        cmd: Command,
-        level: usize,
-        parent: Option<usize>,
-        imports: Vec<PathBuf>,
-        /// Explicitly marked with the prefix, so failing to be a command is
-        /// worth a warning rather than silence.
-        marked: bool,
-        /// Why the code blocks it has could not be its script.
-        unrunnable: Option<String>,
-    }
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut top_imports: Vec<PathBuf> = Vec::new();
     let is_md = |link: &str| link.to_ascii_lowercase().ends_with(".md");
     let md_links = |s: &Section| -> Vec<PathBuf> {
         if !rules.prose_imports {
@@ -219,6 +226,137 @@ pub fn load(
             .map(|l| resolve(&dir, l))
             .collect()
     };
+
+    // What each heading in scope would be called as a command, and the nearest
+    // such heading above every section.
+    let mut heads: Vec<Option<(String, Vec<Arg>)>> = Vec::new();
+    let mut above: Vec<Option<usize>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for (i, s) in sections.iter().enumerate() {
+        if roots.contains(&i) || !scope.contains(&i) {
+            heads.push(None);
+            above.push(None);
+            continue;
+        }
+        while open.last().is_some_and(|&o| sections[o].level >= s.level) {
+            open.pop();
+        }
+        // `### services start` under `## services` may repeat its parents.
+        let parents: Vec<&str> = open
+            .iter()
+            .filter_map(|&o| heads[o].as_ref())
+            .flat_map(|(name, _)| name.split(' '))
+            .collect();
+        let head = rules.strip(&s.title).and_then(|title| match maskfile {
+            true => mask_title(title).map(|(name, args)| (own_name(&name, &parents), args)),
+            false => {
+                let (names, args) = parse_title(title)?;
+                let name = own_name(&names.join(" "), &parents);
+                (!name.contains(' ')).then_some((name, args))
+            }
+        });
+        above.push(open.last().copied());
+        if head.is_some() {
+            open.push(i);
+        }
+        heads.push(head);
+    }
+
+    let script_link = |s: &Section| {
+        s.links
+            .iter()
+            .filter(|l| !is_md(l))
+            .map(|l| resolve(&dir, l))
+            .find(|p| p.is_file())
+            .map(Script::File)
+    };
+
+    // ```yaml wask blocks. One under a command (or a group of them) is for
+    // that command and its subcommands; anywhere else it is for the file.
+    let mut configs: Vec<Vec<(usize, yaml::Pairs)>> = sections.iter().map(|_| Vec::new()).collect();
+    let mut file_configs = Vec::new();
+    if sections.iter().any(|s| !s.configs.is_empty()) {
+        let mut parsed: Vec<Vec<(usize, yaml::Pairs)>> = Vec::new();
+        for s in &sections {
+            let mut own = Vec::new();
+            for (line, src) in &s.configs {
+                let pairs =
+                    yaml::parse(src).map_err(|e| format!("{}: settings: {e}", loc(*line)))?;
+                own.push((*line, pairs));
+            }
+            parsed.push(own);
+        }
+        // Any of the blocks may add the runner that makes a heading a command.
+        let mut all = settings.clone();
+        for (key, value) in parsed.iter().flatten().flat_map(|(_, pairs)| pairs) {
+            let _ = all.apply(key, value, false);
+        }
+        let mut live = vec![false; sections.len()];
+        for i in (0..sections.len()).rev() {
+            let s = &sections[i];
+            live[i] |= match heads[i] {
+                Some(_) => {
+                    s.links.iter().any(|l| is_md(l))
+                        || pick(&s.blocks, &all).script.is_some()
+                        || script_link(s).is_some()
+                }
+                None => !md_links(s).is_empty(),
+            };
+            if let (true, Some(up)) = (live[i], above[i]) {
+                live[up] = true;
+            }
+        }
+        for (i, own) in parsed.into_iter().enumerate() {
+            let mut at = if heads[i].is_some() {
+                Some(i)
+            } else {
+                above[i]
+            };
+            while let Some(up) = at.filter(|&at| !live[at]) {
+                at = above[up];
+            }
+            match at {
+                Some(at) => configs[at].extend(own),
+                None => file_configs.extend(own),
+            }
+        }
+    }
+    let configure = |base: &Settings, configs: Vec<(usize, yaml::Pairs)>| {
+        let mut settings = base.clone();
+        for (line, pairs) in configs {
+            for (key, value) in pairs {
+                let key = key.strip_prefix("wask.").unwrap_or(&key);
+                if let Err(e) = settings.apply(key, &value, false) {
+                    warn(&format!("{}: {e}", loc(line)));
+                }
+            }
+        }
+        Rc::new(settings)
+    };
+    let settings = configure(&settings, file_configs);
+    let mut own_settings: Vec<Rc<Settings>> = Vec::new();
+    for (i, configs) in configs.into_iter().enumerate() {
+        let base = above[i].map_or(&settings, |up| &own_settings[up]).clone();
+        own_settings.push(match configs.is_empty() {
+            true => base,
+            false => configure(&base, configs),
+        });
+    }
+
+    struct Node {
+        cmd: Command,
+        parent: Option<usize>,
+        imports: Vec<PathBuf>,
+        /// Explicitly marked with the prefix, so failing to be a command is
+        /// worth a warning rather than silence.
+        marked: bool,
+        /// Why the code blocks it has could not be its script.
+        unrunnable: Option<String>,
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    // The node made for each section, if one was.
+    let mut node_of: Vec<Option<usize>> = vec![None; sections.len()];
+    let mut top_imports: Vec<PathBuf> = Vec::new();
     let mut near = |s: &Section, name: &str, reason: String| {
         doc.near_misses.push(NearMiss {
             name: name.to_string(),
@@ -235,7 +373,7 @@ pub fn load(
         }
         if !scope.contains(&i) {
             if let (Some(name), Some(names)) = (lone_name(&s.title), &rules.section)
-                && pick(&s.blocks).script.is_some()
+                && pick(&s.blocks, &settings).script.is_some()
             {
                 let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
                 near(
@@ -249,15 +387,12 @@ pub fn load(
             }
             continue;
         }
-        while stack.last().is_some_and(|&n| nodes[n].level >= s.level) {
-            stack.pop();
-        }
-        let parent = stack.last().copied();
+        let parent = above[i].and_then(|up| node_of[up]);
         let marked = rules.prefix.is_some();
         let Some(title) = rules.strip(&s.title) else {
             // Unmarked: documentation, transparent like any prose heading.
             if let Some(name) = lone_name(&s.title)
-                && pick(&s.blocks).script.is_some()
+                && pick(&s.blocks, &settings).script.is_some()
             {
                 near(s, &name, rules.unmarked_reason());
             }
@@ -267,20 +402,7 @@ pub fn load(
             }
             continue;
         };
-        let parsed = parse_title(title).and_then(|(mut names, args)| {
-            // `### services start` under `## services` may repeat its parents.
-            let mut prefix = Vec::new();
-            let mut at = parent;
-            while let Some(i) = at {
-                prefix.insert(0, nodes[i].cmd.name.clone());
-                at = nodes[i].parent;
-            }
-            if names.len() > prefix.len() && names[..prefix.len()] == prefix[..] {
-                names.drain(..prefix.len());
-            }
-            (names.len() == 1).then(|| (names.remove(0), args))
-        });
-        let Some((name, args)) = parsed else {
+        let Some((name, args)) = heads[i].take() else {
             if marked {
                 warn(&format!(
                     "{}: `{}` is marked as a command, but `{title}` is not a command \
@@ -296,15 +418,8 @@ pub fn load(
             }
             continue;
         };
-        let Picked { script, conflict } = pick(&s.blocks);
-        let script = script.or_else(|| {
-            s.links
-                .iter()
-                .filter(|l| !is_md(l))
-                .map(|l| resolve(&dir, l))
-                .find(|p| p.is_file())
-                .map(Script::File)
-        });
+        let Picked { script, conflict } = pick(&s.blocks, &own_settings[i]);
+        let script = script.or_else(|| script_link(s));
         nodes.push(Node {
             cmd: Command {
                 name,
@@ -321,9 +436,8 @@ pub fn load(
                 dir: dir.clone(),
                 file: path.clone(),
                 line: s.line,
-                settings: settings.clone(),
+                settings: own_settings[i].clone(),
             },
-            level: s.level,
             parent,
             imports: s
                 .links
@@ -332,12 +446,16 @@ pub fn load(
                 .map(|l| resolve(&dir, l))
                 .collect(),
             marked,
-            unrunnable: unrunnable(s, &dir),
+            unrunnable: unrunnable(s, &dir, maskfile),
         });
-        stack.push(nodes.len() - 1);
+        node_of[i] = Some(nodes.len() - 1);
     }
 
-    let mut import = |target: &Path, doc: &mut Doc, top: bool| -> Result<Vec<Command>, String> {
+    let mut import = |target: &Path,
+                      base: &Settings,
+                      doc: &mut Doc,
+                      top: bool|
+     -> Result<Vec<Command>, String> {
         let Ok(target) = target.canonicalize() else {
             warn(&format!(
                 "{}: import not found: {}",
@@ -349,7 +467,7 @@ pub fn load(
         if seen.contains(&target) {
             return Ok(Vec::new());
         }
-        let imported = load(&target, &settings, false, seen)?;
+        let imported = load(&target, base, false, seen)?;
         if top {
             doc.name = doc.name.take().or(imported.name);
             doc.title = doc.title.take().or(imported.title);
@@ -367,10 +485,12 @@ pub fn load(
         let mut cmd = node.cmd;
         cmd.subs = std::mem::take(&mut children[i]);
         cmd.subs.reverse();
+        dedup(&mut cmd.subs, &path, maskfile);
         for target in &node.imports {
-            cmd.subs.extend(import(target, &mut doc, false)?);
+            cmd.subs
+                .extend(import(target, &cmd.settings, &mut doc, false)?);
         }
-        dedup(&mut cmd.subs, &path);
+        dedup(&mut cmd.subs, &path, false);
         if cmd.script.is_none() && cmd.subs.is_empty() {
             // A heading that is only documentation.
             if let Some(reason) = node.unrunnable {
@@ -403,10 +523,11 @@ pub fn load(
         }
     }
     top.reverse();
+    dedup(&mut top, &path, maskfile);
     for target in &top_imports {
-        top.extend(import(target, &mut doc, true)?);
+        top.extend(import(target, &settings, &mut doc, true)?);
     }
-    dedup(&mut top, &path);
+    dedup(&mut top, &path, false);
     doc.commands = top;
     Ok(doc)
 }
@@ -417,8 +538,19 @@ fn lone_name(title: &str) -> Option<String> {
     (names.len() == 1).then(|| names.remove(0))
 }
 
+/// A heading's own name, without any parent commands it repeats.
+fn own_name(name: &str, parents: &[&str]) -> String {
+    (0..parents.len())
+        .find_map(|from| {
+            name.strip_prefix(&parents[from..].join(" "))?
+                .strip_prefix(' ')
+        })
+        .unwrap_or(name)
+        .to_string()
+}
+
 /// Why a heading that has code blocks or script links has no script.
-fn unrunnable(s: &Section, dir: &Path) -> Option<String> {
+fn unrunnable(s: &Section, dir: &Path, maskfile: bool) -> Option<String> {
     let missing = s
         .links
         .iter()
@@ -449,15 +581,22 @@ fn unrunnable(s: &Section, dir: &Path) -> Option<String> {
     } else {
         format!("its code blocks are {}", langs.join(", "))
     };
+    let nor = if maskfile {
+        " and no program of that name is on PATH"
+    } else {
+        ""
+    };
     Some(format!(
-        "{what}, and wask has no runner for that: use a language such as `sh`, `bash` \
-         or `python`, or add one under `runners:`"
+        "{what}, and wask has no runner for that{nor}: use a language such as `sh`, \
+         `bash` or `python`, or add one under `runners:`"
     ))
 }
 
-fn dedup(cmds: &mut Vec<Command>, path: &Path) {
+/// Keeps one command per name: the first, or for a maskfile the last, which is
+/// the one mask runs.
+fn dedup(cmds: &mut Vec<Command>, path: &Path, last: bool) {
     let mut names: Vec<String> = Vec::new();
-    cmds.retain(|c| {
+    let mut keep = |c: &Command| {
         if names.contains(&c.name) {
             warn(&format!(
                 "{}: duplicate command `{}` ignored",
@@ -468,7 +607,14 @@ fn dedup(cmds: &mut Vec<Command>, path: &Path) {
         }
         names.push(c.name.clone());
         true
-    });
+    };
+    if last {
+        cmds.reverse();
+        cmds.retain(&mut keep);
+        cmds.reverse();
+    } else {
+        cmds.retain(keep);
+    }
 }
 
 fn resolve(dir: &Path, link: &str) -> PathBuf {
@@ -525,7 +671,7 @@ fn pick_block(blocks: &[Block], settings: &Settings, maskfile: bool) -> Picked {
 /// `name (required) [optional] [rest...]`. Backticks are ignored, so
 /// `` `build (target)` `` and `` `build` (target) `` read the same.
 fn parse_title(title: &str) -> Option<(Vec<String>, Vec<Arg>)> {
-    let title = title.replace('`', "");
+    let title = title.replace('`', "").replace("**", "");
     let mut names = Vec::new();
     let mut args: Vec<Arg> = Vec::new();
     for token in title.split_whitespace() {
@@ -575,6 +721,36 @@ fn parse_title(title: &str) -> Option<(Vec<String>, Vec<Arg>)> {
     (!names.is_empty()).then_some((names, args))
 }
 
+/// A maskfile heading: whatever comes before the first bracket is the name,
+/// spaces and all, and required arguments are filled before optional ones.
+fn mask_title(title: &str) -> Option<(String, Vec<Arg>)> {
+    let title = title.replace('`', "").replace("**", "");
+    let (name, mut rest) = title.split_at(title.find(['(', '[']).unwrap_or(title.len()));
+    let mut args: Vec<Arg> = Vec::new();
+    while let Some(open) = rest.find(['(', '[']) {
+        let required = rest[open..].starts_with('(');
+        let close = if required { ')' } else { ']' };
+        let end = open + rest[open..].find(close)?;
+        let inner = rest[open + 1..end].trim();
+        if !inner.is_empty() {
+            args.push(Arg {
+                name: inner.trim_end_matches("...").to_string(),
+                required,
+                variadic: inner.ends_with("..."),
+            });
+        }
+        rest = &rest[end + 1..];
+    }
+    args.sort_by_key(|a| !a.required);
+    // Only the last argument can take whatever is left.
+    let count = args.len();
+    for arg in args.iter_mut().take(count.saturating_sub(1)) {
+        arg.variadic = false;
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some((name, args))
+}
+
 #[derive(Debug, Default)]
 struct Section {
     level: usize,
@@ -584,6 +760,8 @@ struct Section {
     quote: Option<String>,
     para: Option<String>,
     blocks: Vec<Block>,
+    /// ```yaml wask blocks: the line and the YAML.
+    configs: Vec<(usize, String)>,
     opts: Vec<Opt>,
     links: Vec<String>,
 }
@@ -596,13 +774,14 @@ struct Block {
 }
 
 /// An open code fence: marker char, marker length, indent, language, and
-/// whether the info string marks it as an example.
+/// whether the info string marks it as an example or as settings for wask.
 pub struct Fence {
     ch: char,
     len: usize,
     indent: usize,
     pub lang: String,
     pub example: bool,
+    pub config: bool,
 }
 
 impl Fence {
@@ -621,6 +800,7 @@ impl Fence {
             true => String::new(),
             false => words.next().unwrap_or("").to_ascii_lowercase(),
         };
+        let config = matches!(lang.as_str(), "yaml" | "yml") && words.clone().any(|w| w == "wask");
         // `bash example`, `bash,ignore`, `bash {.no_run}`, `sh { ignore=true }`,
         // `sh {"ignore":"true"}`.
         let example = words.any(|w| {
@@ -637,12 +817,16 @@ impl Fence {
             indent: line.len() - text.len(),
             lang,
             example,
+            config: config && !example,
         })
     }
 
     pub fn closes(&self, line: &str) -> bool {
         let text = line.trim();
-        text.chars().count() >= self.len && text.chars().all(|c| c == self.ch)
+        // Indented any deeper, it is part of the code.
+        indent(line) < self.indent + 4
+            && text.chars().count() >= self.len
+            && text.chars().all(|c| c == self.ch)
     }
 
     /// A content line with the fence's own indentation removed.
@@ -664,6 +848,26 @@ pub fn at_links(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Width of the leading whitespace; a tab counts as four.
+fn indent(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Undoes markdown escapes such as the `\_` some formatters write.
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' || !chars.peek().is_some_and(char::is_ascii_punctuation) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn bullet(line: &str) -> Option<(usize, &str)> {
     let text = line.trim_start();
     let rest = ["* ", "- ", "+ "]
@@ -674,35 +878,39 @@ fn bullet(line: &str) -> Option<(usize, &str)> {
 
 /// Splits the body into sections, one per heading. `first_line` is the line
 /// number of the body's first line in the file.
-fn scan(body: &str, first_line: usize) -> Vec<Section> {
+fn scan(body: &str, first_line: usize, maskfile: bool) -> Vec<Section> {
     let mut secs = vec![Section::default()];
-    let mut fence: Option<(Fence, Vec<&str>)> = None;
+    let mut fence: Option<(Fence, usize, Vec<&str>)> = None;
     // Inside an OPTIONS list: the indent of its top-level bullets, once known.
     let mut opts: Option<Option<usize>> = None;
+    let mut comment = false;
+    // The previous line, when it continues into this one.
+    let mut before = Before::Blank;
 
     for (n, line) in body.lines().enumerate() {
+        let line_no = first_line + n;
         let cur = secs.last_mut().expect("starts non-empty");
-        if let Some((f, buf)) = &mut fence {
-            if f.closes(line) {
-                let mut source = buf.join("\n");
-                source.push('\n');
-                cur.blocks.push(Block {
-                    lang: f.lang.clone(),
-                    source,
-                    example: f.example,
-                });
-                fence = None;
-            } else {
+        if let Some((f, _, buf)) = &mut fence {
+            if !f.closes(line) {
                 buf.push(f.strip(line));
+            } else if let Some((f, at, buf)) = fence.take() {
+                cur.close(&f, at, &buf);
             }
             continue;
         }
-        if let Some(f) = Fence::open(line) {
-            fence = Some((f, Vec::new()));
-            opts = None;
+        let text = line.trim();
+        // Commented-out commands are not commands.
+        if comment || text.starts_with("<!--") {
+            comment = !text.contains("-->");
             continue;
         }
-        let text = line.trim();
+        if let Some(f) = Fence::open(line) {
+            fence = Some((f, line_no, Vec::new()));
+            opts = None;
+            before = Before::Blank;
+            continue;
+        }
+        let was = std::mem::replace(&mut before, Before::Blank);
         if text.is_empty() {
             continue;
         }
@@ -710,7 +918,7 @@ fn scan(body: &str, first_line: usize) -> Vec<Section> {
             if let Some((indent, item)) = bullet(line) {
                 if indent <= *top.get_or_insert(indent) {
                     cur.opts.push(Opt {
-                        name: item.trim_matches('`').to_string(),
+                        name: unescape(item.trim_matches('`')),
                         short: None,
                         long: None,
                         kind: Kind::Bool,
@@ -719,52 +927,92 @@ fn scan(body: &str, first_line: usize) -> Vec<Section> {
                         desc: String::new(),
                     });
                 } else if let Some(opt) = cur.opts.last_mut() {
-                    option_property(opt, item);
+                    option_property(opt, item, maskfile);
                 }
                 continue;
-            }
-            for opt in cur
-                .opts
-                .iter_mut()
-                .filter(|o| o.short.is_none() && o.long.is_none())
-            {
-                opt.long = Some(opt.name.clone());
             }
             opts = None;
         }
 
+        // Four spaces make it code, not a heading.
+        let block = indent(line) < 4;
         let hashes = text.chars().take_while(|c| *c == '#').count();
-        if (1..=6).contains(&hashes) && text[hashes..].starts_with([' ', '\t']) {
+        let underline = text.chars().all(|c| c == '=') || text.chars().all(|c| c == '-');
+        if block && (1..=6).contains(&hashes) && text[hashes..].starts_with([' ', '\t']) {
             secs.push(Section {
                 level: hashes,
-                line: first_line + n,
-                title: text[hashes..]
-                    .trim()
-                    .trim_end_matches('#')
-                    .trim()
-                    .to_string(),
+                line: line_no,
+                title: unescape(text[hashes..].trim().trim_end_matches('#').trim()),
+                ..Section::default()
+            });
+        } else if let (true, true, true, Before::Para { line, title, first }) =
+            (maskfile, block, underline, &was)
+        {
+            // An underlined heading. Only mask's own files get these: in
+            // prose, `---` straight after a paragraph is usually a mistake.
+            if *first {
+                cur.para = None;
+            }
+            secs.push(Section {
+                level: if text.starts_with('=') { 1 } else { 2 },
+                line: *line,
+                title: unescape(title),
                 ..Section::default()
             });
         } else if let Some(quote) = text.strip_prefix('>') {
             let quote = quote.trim();
-            if cur.quote.is_none() && cur.blocks.is_empty() && !quote.is_empty() {
-                cur.quote = Some(quote.to_string());
+            before = Before::Other;
+            if quote.is_empty() {
+                continue;
             }
-        } else if text
-            .trim_matches('*')
-            .trim_end_matches(':')
-            .eq_ignore_ascii_case("options")
-            && text.starts_with("**")
+            match &mut cur.quote {
+                // A maskfile may also describe a command after its script.
+                None if cur.blocks.is_empty() || maskfile => {
+                    cur.quote = Some(quote.to_string());
+                    before = Before::Quote;
+                }
+                Some(whole) if was == Before::Quote => {
+                    whole.push(' ');
+                    whole.push_str(quote);
+                    before = Before::Quote;
+                }
+                _ => {}
+            }
+        } else if text == "OPTIONS"
+            || text.starts_with("**")
+                && text
+                    .trim_matches('*')
+                    .trim_end_matches(':')
+                    .eq_ignore_ascii_case("options")
         {
             opts = Some(None);
         } else {
-            let before = cur.links.len();
+            let links = cur.links.len();
             cur.links.extend(at_links(text).map(str::to_string));
-            let plain = cur.links.len() == before && bullet(line).is_none();
-            if plain && cur.para.is_none() && cur.blocks.is_empty() {
+            let plain = cur.links.len() == links && bullet(line).is_none();
+            let first = plain && cur.para.is_none() && cur.blocks.is_empty();
+            if first {
                 cur.para = Some(text.to_string());
             }
+            before = match was {
+                Before::Para { line, title, first } if plain => Before::Para {
+                    line,
+                    title: format!("{title} {text}"),
+                    first,
+                },
+                Before::Blank if plain && indent(line) == 0 => Before::Para {
+                    line: line_no,
+                    title: text.to_string(),
+                    first,
+                },
+                _ => Before::Other,
+            };
         }
+    }
+    // Markdown closes an open fence at the end of the file.
+    if let Some((f, at, buf)) = fence {
+        let cur = secs.last_mut().expect("starts non-empty");
+        cur.close(&f, at, &buf);
     }
     for sec in &mut secs {
         for opt in sec
@@ -778,7 +1026,39 @@ fn scan(body: &str, first_line: usize) -> Vec<Section> {
     secs
 }
 
-fn option_property(opt: &mut Opt, item: &str) {
+/// What the previous line was, as far as it matters to the next one.
+#[derive(PartialEq)]
+enum Before {
+    /// Nothing that can continue: an empty line, a heading or a code block.
+    Blank,
+    Quote,
+    /// A paragraph, which turns into a heading when it is underlined. `first`
+    /// is whether it was taken for the section's description.
+    Para {
+        line: usize,
+        title: String,
+        first: bool,
+    },
+    Other,
+}
+
+impl Section {
+    fn close(&mut self, fence: &Fence, line: usize, lines: &[&str]) {
+        let mut source = lines.join("\n");
+        source.push('\n');
+        if fence.config {
+            self.configs.push((line, source));
+        } else {
+            self.blocks.push(Block {
+                lang: fence.lang.clone(),
+                source,
+                example: fence.example,
+            });
+        }
+    }
+}
+
+fn option_property(opt: &mut Opt, item: &str, maskfile: bool) {
     let (key, value) = match item.split_once(':') {
         Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim()),
         None => (item.trim().to_ascii_lowercase(), ""),
@@ -806,7 +1086,8 @@ fn option_property(opt: &mut Opt, item: &str) {
                 .map(|c| c.trim().to_string())
                 .filter(|c| !c.is_empty())
                 .collect();
-            if opt.kind == Kind::Bool {
+            // To mask, a flag without a `type` is a boolean whatever else it says.
+            if opt.kind == Kind::Bool && !maskfile {
                 opt.kind = Kind::String;
             }
         }
@@ -876,6 +1157,7 @@ mod tests {
              **OPTIONS**\n* port\n    * flags: -p --port\n    * type: number\n    * required\n\
              * watch\n\n~~~bash\necho \"## not a heading\"\n~~~\n\n```sh example\nwask serve\n```\n",
             3,
+            false,
         );
         assert_eq!(secs.len(), 3);
         assert_eq!(secs[1].links, ["SKILL.md"]);
@@ -887,6 +1169,66 @@ mod tests {
         assert_eq!(serve.opts[0].short, Some('p'));
         assert!(serve.opts[0].required && serve.opts[0].kind == Kind::Number);
         assert_eq!(serve.opts[1].long.as_deref(), Some("watch"));
+    }
+
+    #[test]
+    fn scan_skips_comments_and_indented_code() {
+        let src = "\
+## one
+<!-- kept for
+## old
+~~~sh
+echo old
+~~~
+-->
+> First line
+> and second
+
+    # not a heading
+
+~~~~sh
+cat <<X
+    ~~~~
+X
+~~~~
+Two
+---
+```yaml wask
+dir: file
+```
+```sh
+echo open";
+        let secs = scan(src, 1, true);
+        let titles: Vec<&str> = secs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["", "one", "Two"]);
+        assert_eq!(secs[1].quote.as_deref(), Some("First line and second"));
+        assert_eq!(secs[1].blocks[0].source, "cat <<X\n    ~~~~\nX\n");
+        assert_eq!((secs[2].level, secs[2].line), (2, 18));
+        assert_eq!(secs[2].configs, [(20, "dir: file\n".to_string())]);
+        assert_eq!(secs[2].blocks[0].source, "echo open\n");
+        // Elsewhere `---` after a paragraph stays a divider.
+        assert_eq!(scan("Two\n---\n", 1, false).len(), 1);
+    }
+
+    #[test]
+    fn mask_titles() {
+        let (name, args) = mask_title("run all [opt] (file name) (my-arg)").unwrap();
+        assert_eq!(name, "run all");
+        let args: Vec<_> = args.iter().map(|a| (a.name.as_str(), a.required)).collect();
+        assert_eq!(
+            args,
+            [("file name", true), ("my-arg", true), ("opt", false)]
+        );
+        assert_eq!(mask_title("do_it!").unwrap().0, "do_it!");
+        assert!(mask_title("(only) [args]").is_none());
+        assert_eq!(own_name("services start db", &["services", "start"]), "db");
+        assert_eq!(own_name("start db", &["services", "start"]), "db");
+        assert_eq!(own_name("services", &["services"]), "services");
+        assert_eq!(own_name("test-all", &["test"]), "test-all");
+        assert_eq!(
+            unescape("(test\\_case) \\[x\\] a\\b"),
+            "(test_case) [x] a\\b"
+        );
     }
 
     #[test]

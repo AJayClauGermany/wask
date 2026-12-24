@@ -1,14 +1,19 @@
 //! Running a command's script with its arguments in the environment.
 
-use crate::config::{DirMode, canonical_lang};
+use crate::config::{DirMode, canonical_lang, plain_argv};
 use crate::model::{Command, Script};
+use crate::require;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 pub struct Context<'a> {
     pub exe: &'a Path,
     pub root_file: &'a Path,
+    /// Whether the root file is read as a maskfile, so that `$MASK` calls back
+    /// into it the same way.
+    pub maskfile: bool,
 }
 
 /// Runs the command and returns its exit code.
@@ -22,6 +27,7 @@ pub fn run(cmd: &Command, vars: &[(String, String)], ctx: &Context) -> Result<i3
         ));
     }
     let script = cmd.script.as_ref().ok_or("command has no script")?;
+    require::check(cmd)?;
     let mut temp: Option<PathBuf> = None;
     let argv = match script {
         Script::Inline { lang, source } => {
@@ -38,7 +44,8 @@ pub fn run(cmd: &Command, vars: &[(String, String)], ctx: &Context) -> Result<i3
     child.args(&argv[1..]);
     child.envs(cmd.settings.env.iter().map(|(k, v)| (k, v)));
     let root_dir = ctx.root_file.parent().unwrap_or(Path::new("."));
-    let alias = format!("{} --file {}", ctx.exe.display(), ctx.root_file.display());
+    let flag = if ctx.maskfile { "--maskfile" } else { "--file" };
+    let alias = format!("{} {flag} {}", ctx.exe.display(), ctx.root_file.display());
     child.env("WASK", &alias);
     child.env("WASK_DIR", &cmd.dir);
     child.env("WASK_ROOT", root_dir);
@@ -51,18 +58,55 @@ pub fn run(cmd: &Command, vars: &[(String, String)], ctx: &Context) -> Result<i3
         child.current_dir(&cmd.dir);
     }
 
-    let status = child.status();
+    let status = if temp.is_none() {
+        become_script(&mut child)
+    } else {
+        child.status()
+    };
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
     }
     match status {
-        Ok(status) => Ok(status.code().unwrap_or(1)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+        Ok(status) => Ok(exit_code(status)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
             "`{}` is not installed or not on PATH (set a different runner under `runners:`)",
             argv[0]
         )),
         Err(e) => Err(format!("failed to run `{}`: {e}", argv[0])),
     }
+}
+
+/// Replaces wask with the script where the platform can, so that signals (a
+/// timeout, an agent giving up) reach the script instead of orphaning it.
+/// Only returns on failure there.
+#[cfg(unix)]
+fn become_script(child: &mut process::Command) -> io::Result<process::ExitStatus> {
+    use std::os::unix::process::CommandExt;
+    Err(child.exec())
+}
+
+#[cfg(not(unix))]
+fn become_script(child: &mut process::Command) -> io::Result<process::ExitStatus> {
+    child.status()
+}
+
+/// The script's exit code, or 128 + the signal that ended it, as in a shell.
+fn exit_code(status: process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Creates the temporary script, readable only by this user and never through
+/// a file or link that was already there.
+fn write_new(path: &Path, source: &str) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(source.as_bytes())
 }
 
 /// Fills a runner template. `{script}` is the source itself, `{file}` a
@@ -88,7 +132,7 @@ fn inline_argv(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
         let path = std::env::temp_dir().join(format!("wask-{}-{nanos}.{ext}", process::id()));
-        fs::write(&path, source).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_new(&path, source).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.to_string_lossy().into_owned();
         for arg in &mut argv {
             *arg = arg.replace("{file}", &name);
@@ -119,17 +163,7 @@ fn file_argv(cmd: &Command, path: &Path) -> Result<Vec<String>, String> {
     let template = cmd.settings.runner(lang).ok_or_else(|| {
         format!("{name}: not executable and no runner is known for its extension")
     })?;
-    // Drop the inline-source part of the template (`-c {script}`).
-    let mut argv: Vec<String> = Vec::new();
-    for part in template.split_whitespace() {
-        if part.contains("{script}") {
-            if argv.len() > 1 && argv.last().is_some_and(|a| a.starts_with(['-', '/'])) {
-                argv.pop();
-            }
-        } else if !part.contains("{file}") {
-            argv.push(part.to_string());
-        }
-    }
+    let mut argv = plain_argv(&template);
     argv.push(name);
     Ok(argv)
 }

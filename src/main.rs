@@ -6,6 +6,7 @@ mod introspect;
 mod markdown;
 mod model;
 mod render;
+mod require;
 mod run;
 mod yaml;
 
@@ -19,6 +20,7 @@ const USAGE_ERROR: u8 = 2;
 enum Mode {
     Run,
     Introspect,
+    IntrospectMask,
     Render,
     Trust,
 }
@@ -33,14 +35,18 @@ fn main() -> ExitCode {
     }
 }
 
+fn task_file(dir: &Path) -> Option<PathBuf> {
+    ["WASK.md", "wask.md", "maskfile.md"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
 /// The nearest WASK.md (the opt-in file) or maskfile.md, looking upward from
 /// `start` but never past the top of a git repository.
 fn discover(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
-        let found = ["WASK.md", "wask.md", "maskfile.md"]
-            .iter()
-            .map(|name| dir.join(name))
-            .find(|p| p.is_file());
+        let found = task_file(dir);
         if found.is_some() || dir.join(".git").exists() {
             return found;
         }
@@ -78,7 +84,17 @@ fn real_main() -> Result<u8, String> {
                 println!("wask {}", env!("CARGO_PKG_VERSION"));
                 return Ok(0);
             }
-            "--introspect" => mode = Mode::Introspect,
+            "--introspect" => {
+                mode = match inline {
+                    None => Mode::Introspect,
+                    Some("mask") => Mode::IntrospectMask,
+                    Some(other) => {
+                        return Err(format!(
+                            "`--introspect` takes no value or `mask`, got `{other}`"
+                        ));
+                    }
+                }
+            }
             "--render" => mode = Mode::Render,
             "--trust" => mode = Mode::Trust,
             _ => break,
@@ -103,15 +119,21 @@ fn real_main() -> Result<u8, String> {
                 .into(),
         );
     };
+    // `--file path/to/skill` means the file in that folder.
+    let file = match file.is_dir() {
+        true => task_file(&file).unwrap_or_else(|| file.join("SKILL.md")),
+        false => file,
+    };
     let root = file
         .canonicalize()
         .map_err(|e| format!("{}: {e}", file.display()))?;
 
     let mut settings = config::load_global()?;
-    let is_maskfile = root
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("maskfile.md"));
-    settings.mask_compat |= maskfile || is_maskfile;
+    let maskfile = maskfile
+        || root
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("maskfile.md"));
+    settings.mask_compat |= maskfile;
 
     match mode {
         Mode::Render => {
@@ -119,13 +141,20 @@ fn real_main() -> Result<u8, String> {
             return Ok(0);
         }
         Mode::Trust => return render::trust(&root).map(|()| 0),
-        Mode::Introspect | Mode::Run => {}
+        Mode::Introspect | Mode::IntrospectMask | Mode::Run => {}
     }
 
     let doc = markdown::load(&root, &settings, maskfile, &mut Vec::new())?;
-    if let Mode::Introspect = mode {
-        println!("{}", introspect::document(&doc, &root));
-        return Ok(0);
+    match mode {
+        Mode::Introspect => {
+            println!("{}", introspect::document(&doc, &root));
+            return Ok(0);
+        }
+        Mode::IntrospectMask => {
+            println!("{}", introspect::mask_document(&doc));
+            return Ok(0);
+        }
+        _ => {}
     }
     let title = doc.title.as_deref().or(doc.name.as_deref());
     let root_help = || cli::root_help(title, doc.description.as_deref(), &doc.commands);
@@ -144,6 +173,11 @@ fn real_main() -> Result<u8, String> {
                 miss.line,
                 miss.reason
             ));
+        }
+        if help && rest.is_empty() {
+            markdown::warn(&msg);
+            print!("{}", root_help());
+            return Ok(0);
         }
         return Err(msg);
     }
@@ -190,6 +224,7 @@ fn real_main() -> Result<u8, String> {
     let ctx = run::Context {
         exe: &exe,
         root_file: &root,
+        maskfile,
     };
     let code = run::run(cmd, &vars, &ctx)?;
     Ok(u8::try_from(code).unwrap_or(1))
