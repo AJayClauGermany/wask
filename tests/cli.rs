@@ -488,3 +488,302 @@ fn explains_why_a_heading_is_not_a_command() {
             .contains("only headings under `Commands` or `Tasks`")
     );
 }
+
+/// Things mask 0.11.7 accepts that are easy to miss; each expectation was
+/// checked against the real thing.
+const MASK_CORNERS: &str = r#"# Corners
+
+## run all (dir) [pattern]
+
+~~~bash
+set -u
+echo "dir=$dir pattern=$pattern"
+~~~
+
+## reordered [opt] (req)
+
+~~~sh
+echo "req=$req opt=$opt"
+~~~
+
+## do_it! (test\_case)
+
+~~~sh
+echo "did $test_case"
+~~~
+
+## dashes (my-arg)
+
+**OPTIONS**
+* dry-run
+    * flags: --dry-run
+* mode
+    * flags: --mode
+    * choices: A, B
+
+~~~python3
+import os
+print(os.environ["my-arg"], os.environ.get("dry-run"), os.environ.get("mode"))
+~~~
+
+## other-language
+
+~~~env
+ignored: `env -c ...` fails, but it is what mask would run
+~~~
+
+<!--
+## disabled
+
+~~~sh
+echo disabled
+~~~
+-->
+
+## indented
+
+    # not a heading
+
+~~~sh
+echo indented
+~~~
+
+## twice
+
+~~~sh
+echo first
+~~~
+
+## twice
+
+~~~sh
+echo second
+~~~
+
+Underlined
+----------
+
+~~~sh
+echo underlined
+~~~
+
+## back
+
+~~~sh
+$MASK reordered from-mask
+~~~
+
+# Appendix
+
+## hidden
+
+~~~sh
+echo hidden
+~~~
+"#;
+
+#[test]
+fn a_maskfile_behaves_as_in_mask() {
+    let sb = Sandbox::new("corners");
+    // Not called maskfile.md, so only `--maskfile` says what it is.
+    sb.write("tasks.md", MASK_CORNERS);
+    let run = |args: &[&str]| sb.run(&[&["--maskfile", "tasks.md"], args].concat());
+
+    // Multi-word names, and optional arguments that are empty, not unset.
+    assert_eq!(run(&["run all", "src"]).stdout, "dir=src pattern=\n");
+    assert_eq!(run(&["reordered", "a", "b"]).stdout, "req=a opt=b\n");
+    assert_eq!(run(&["do_it!", "x"]).stdout, "did x\n");
+    assert_eq!(
+        run(&["dashes", "x", "--dry-run", "--mode"]).stdout,
+        "x true true\n"
+    );
+    assert_eq!(run(&["indented"]).stdout, "indented\n");
+    assert_eq!(run(&["twice"]).stdout, "second\n");
+    assert_eq!(run(&["Underlined"]).stdout, "underlined\n");
+    // `$MASK` reads the file as a maskfile again.
+    assert_eq!(run(&["back"]).stdout, "req=from-mask opt=\n");
+
+    let help = run(&["--help"]).stdout;
+    assert!(help.contains("other-language"), "{help}");
+    assert!(!help.contains("disabled") && !help.contains("hidden"));
+    assert_eq!(run(&["disabled"]).code, 2);
+    assert!(run(&["hidden"]).stderr.contains("second `#` title"));
+    assert!(
+        run(&["help", "run all"])
+            .stdout
+            .contains("wask 'run all' <dir> [pattern]")
+    );
+}
+
+#[test]
+fn introspects_in_masks_format() {
+    let sb = Sandbox::new("mask-json");
+    sb.write(
+        "maskfile.md",
+        "# Document Title\n\n## somecommand (a) [b]\n> The command description\n\n\
+         ~~~bash\necho something\n~~~\n",
+    );
+    assert_eq!(
+        sb.run(&["--introspect=mask"]).stdout,
+        concat!(
+            r#"{"title":"Document Title","description":"","commands":[{"level":2,"#,
+            r#""name":"somecommand","description":"The command description","#,
+            r#""script":{"executor":"bash","source":"echo something\n"},"subcommands":[],"#,
+            r#""required_args":[{"name":"a"}],"optional_args":[{"name":"b"}],"#,
+            r#""named_flags":[{"name":"verbose","description":"Sets the level of verbosity","#,
+            r#""short":"v","long":"verbose","multiple":false,"takes_value":false,"#,
+            r#""validate_as_number":false,"choices":[],"required":false}]}]}"#,
+            "\n"
+        )
+    );
+    assert_eq!(sb.run(&["--introspect=yaml"]).code, 2);
+}
+
+const CONFIGURED_SKILL: &str = r#"---
+name: configured
+description: Has settings.
+wask:
+  requires:
+    tool: ">=2"
+---
+
+# Configured
+
+## Configuration
+
+```yaml wask
+version-commands:
+  tool: sh tool-version.sh
+  old: echo old 1.4
+env:
+  MODE: file
+dir: file
+```
+
+```yaml wask example
+env:
+  MODE: example
+```
+
+## Commands
+
+### plain
+
+```sh
+echo "plain $MODE"
+```
+
+### blocked
+
+```yaml wask
+requires:
+  old: ">=2, <3"
+  no-such-tool:
+```
+
+```sh
+echo never
+```
+
+### group
+
+```yaml wask
+env: { MODE: group }
+runners:
+  shout: echo {version} {script}
+  loud: echo loud {script}
+requires:
+  shout: "3.1"
+```
+
+#### inherits
+
+```loud
+$MODE
+```
+
+#### pinned
+
+```yaml wask
+version-commands: { shout: echo 3.1.4 }
+```
+
+```shout
+text
+```
+
+#### invalid
+
+```yaml wask
+requires: { tool: latest }
+```
+
+```sh
+echo never
+```
+"#;
+
+#[test]
+fn settings_blocks_and_requirements() {
+    let sb = Sandbox::new("configured");
+    sb.write("skill/SKILL.md", CONFIGURED_SKILL)
+        .write("skill/tool-version.sh", "echo tool version 2.5\n")
+        .write("WASK.md", "# Tasks\n\n@skill/SKILL.md\n");
+
+    // A block outside any command is for the whole file; examples are not read.
+    assert_eq!(sb.run(&["plain"]).stdout, "plain file\n");
+    // `--file` also takes the skill's folder.
+    assert_eq!(sb.run(&["-f", "skill", "plain"]).stdout, "plain file\n");
+
+    // Everything unmet is reported at once, and nothing runs.
+    let blocked = sb.run(&["blocked"]);
+    assert_eq!((blocked.code, blocked.stdout.as_str()), (2, ""));
+    assert!(
+        blocked
+            .stderr
+            .contains("old >=2, <3: `echo old 1.4` reports 1.4"),
+        "{}",
+        blocked.stderr
+    );
+    assert!(
+        blocked
+            .stderr
+            .contains("`no-such-tool` is not installed or not on PATH")
+    );
+
+    // Under a group they reach its subcommands, and `{version}` the runner.
+    assert_eq!(sb.run(&["group", "pinned"]).stdout, "3.1 text\n\n");
+    let inherits = sb.run(&["group", "inherits"]);
+    assert_eq!(inherits.code, 2, "{}", inherits.stdout);
+
+    // A version that makes no sense stops the command that asked for it.
+    let invalid = sb.run(&["group", "invalid"]);
+    assert_eq!((invalid.code, invalid.stdout.as_str()), (2, ""));
+    assert!(invalid.stderr.contains("`latest` is not a version"));
+
+    let json = sb.run(&["--introspect"]).stdout;
+    assert!(
+        json.contains(r#""requires":{"tool":">=2","old":">=2, <3","no-such-tool":"*"}"#),
+        "{json}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn signals_reach_the_script() {
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new("signals");
+    sb.write("WASK.md", "## pid\n\n```sh\necho $$; kill -TERM $$\n```\n");
+    let child = Command::new(env!("CARGO_BIN_EXE_wask"))
+        .arg("pid")
+        .current_dir(&sb.0)
+        .env("WASK_CONFIG", sb.0.join("none"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The script took wask's place, so whoever stops wask stops the script.
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{pid}\n"));
+    assert_eq!(out.status.signal(), Some(15));
+}

@@ -74,6 +74,19 @@ pub fn parse(src: &str) -> Result<Pairs, String> {
         };
         let value = strip_comment(value);
         if value.is_empty() {
+            // Nothing nested below: an empty value, such as `jq:`.
+            let next = lines[i..]
+                .iter()
+                .map(|l| (l.len() - l.trim_start().len(), l.trim_start()));
+            let next = next
+                .into_iter()
+                .find(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+            let nested = next.is_some_and(|(n, l)| {
+                n > indent || n == indent && (l == "-" || l.starts_with("- "))
+            });
+            if !nested {
+                out.push((path.clone(), String::new()));
+            }
             stack.push((indent, path));
         } else if is_block_marker(value) {
             let mut block: Vec<&str> = Vec::new();
@@ -87,10 +100,60 @@ pub fn parse(src: &str) -> Result<Pairs, String> {
             }
             out.push((path, block_scalar(&block, value.starts_with('>'))));
         } else {
-            out.push((path, scalar(value)));
+            flow(path, value, &mut out);
         }
     }
     Ok(out)
+}
+
+/// A value on the same line as its key: an inline map (`{a: 1, b: 2}`) or a
+/// scalar. Something in braces that is not a map, like `{script}`, is text.
+fn flow(path: String, value: &str, out: &mut Pairs) {
+    let inner = value.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+    let pairs: Option<Vec<(String, &str)>> =
+        inner.and_then(|inner| split_items(inner).into_iter().map(split_key).collect());
+    match pairs {
+        Some(pairs) if !pairs.is_empty() => {
+            for (key, value) in pairs {
+                flow(format!("{path}.{key}"), value, out);
+            }
+        }
+        Some(_) => out.push((path, String::new())),
+        None => out.push((path, scalar(value))),
+    }
+}
+
+/// Splits the inside of `[...]` or `{...}` at its own commas, not those in
+/// quotes or nested brackets.
+fn split_items(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, c) in inner.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"') => quote = Some(c),
+            // An apostrophe inside a word is not a quote.
+            (None, '\'')
+                if inner[start..at].trim_end().ends_with(':')
+                    || inner[start..at].trim().is_empty() =>
+            {
+                quote = Some(c);
+            }
+            (None, '[' | '{') => depth += 1,
+            (None, ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                items.push(inner[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(inner[start..].trim());
+    items.retain(|item| !item.is_empty());
+    items
 }
 
 pub fn parse_bool(v: &str) -> Option<bool> {
@@ -192,8 +255,8 @@ fn scalar(v: &str) -> String {
     } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
         v[1..v.len() - 1].replace("''", "'")
     } else if v.len() >= 2 && v.starts_with('[') && v.ends_with(']') {
-        let items: Vec<String> = v[1..v.len() - 1]
-            .split(',')
+        let items: Vec<String> = split_items(&v[1..v.len() - 1])
+            .into_iter()
             .map(scalar)
             .filter(|s| !s.is_empty())
             .collect();
@@ -253,6 +316,30 @@ literal: |
         assert_eq!(get(&p, "wask.env.GREETING"), "it's # fine");
         assert_eq!(get(&p, "metadata.wask.section"), "Tasks");
         assert_eq!(get(&p, "literal"), "one\ntwo");
+    }
+
+    #[test]
+    fn inline_maps_and_empty_values() {
+        let src = "\
+metadata: { wask.prefix: \"task:\", nested: {a: 'x, y', b: [1, \"2, 3\"]} }
+runner: {script}
+requires:
+  jq:
+  git: # any
+  node: \">=20, <23\"
+env:
+last:
+";
+        let p = parse(src).unwrap();
+        assert_eq!(get(&p, "metadata.wask.prefix"), "task:");
+        assert_eq!(get(&p, "metadata.nested.a"), "x, y");
+        assert_eq!(get(&p, "metadata.nested.b"), "1, 2, 3");
+        assert_eq!(get(&p, "runner"), "{script}");
+        assert_eq!(get(&p, "requires.jq"), "");
+        assert_eq!(get(&p, "requires.git"), "");
+        assert_eq!(get(&p, "requires.node"), ">=20, <23");
+        assert_eq!((get(&p, "env"), get(&p, "last")), ("", ""));
+        assert!(!p.iter().any(|(k, _)| k == "requires"));
     }
 
     #[test]

@@ -44,6 +44,11 @@ git log --oneline ${limit:+-n "$limit"} ${since:+"$since"..HEAD}
 
 > Check a draft against the house style
 
+```yaml wask
+requires:
+  python: ">=3.8"
+```
+
 @scripts/check.py
 
 ### style

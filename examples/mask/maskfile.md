@@ -27,6 +27,7 @@ echo "Testing $file ${test_case:-all}"
     * desc: Which port to serve on
 * color
     * flags: --color
+    * type: string
     * choices: RED, BLUE
 
 ~~~bash

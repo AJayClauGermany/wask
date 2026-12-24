@@ -43,7 +43,8 @@ wask help build          # or: wask build --help
 
 ## The format
 
-This is the maskfile format, so an existing `maskfile.md` runs unchanged.
+This is the maskfile format, so an existing `maskfile.md` runs unchanged (see
+[Coming from mask](#coming-from-mask) for the details).
 
 | Markdown | Meaning |
 | --- | --- |
@@ -71,9 +72,33 @@ code becomes the exit code of `wask`; bad usage exits with 2.
 | `$WASK_ROOT` | Folder of the file `wask` started from |
 | `$MASK`, `$MASKFILE_DIR` | Set for `maskfile.md`, `--maskfile`, or `mask-compat: true` |
 
+Commands inside an HTML comment are switched off.
+
 Built-in runners: `sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`, `js`, `py`, `rb`,
 `php`, `lua`, `swift`, `powershell`, `cmd`. A command can offer a `powershell`
 or `cmd` block next to its `bash` one; the block for the current platform runs.
+
+### Coming from mask
+
+A `maskfile.md`, or any file passed with `--maskfile`, is read by mask's rules,
+checked against mask 0.11.7: what mask runs, wask runs with the same result.
+That includes the parts where wask is otherwise stricter: names with spaces or
+symbols (`wask 'run all'`), any language whose program is on PATH, optional
+arguments that are empty rather than unset, `process.env["dry-run"]` with its
+dash, underlined headings, the last of two same-named commands, and stopping at
+a second `#` title. `$MASK` calls back into wask, so mask need not be installed.
+
+What stays different:
+
+- Error messages are worded differently, and bad usage exits with 2, not 1.
+- `wask` and `wask services` without a subcommand print help and exit with 0.
+- `--introspect` prints wask's own JSON. `--introspect=mask` prints mask's.
+- `python` blocks fall back to `python3` where there is no `python`.
+- A script killed by a signal is a failure (128 + the signal), not a success.
+
+In other files, `mask-compat: true` gives scripts mask's environment (`$MASK`,
+`$MASKFILE_DIR`, empty optional arguments, names with dashes) without changing
+how the file is read.
 
 ## Commands or documentation?
 
@@ -183,7 +208,8 @@ Link a skill from `WASK.md` the way `CLAUDE.md` links files:
 A line like that at the top of the file adds the skill's commands at the top
 level. Under a heading (`## notes` then `@skills/.../SKILL.md`) they become
 subcommands of it. You can also run a skill directly with
-`wask --file path/to/SKILL.md`.
+`wask --file path/to/SKILL.md`, or just the skill's folder:
+`wask --file path/to/skill changes`.
 
 A `SKILL.md` is mostly prose with example snippets, so only the headings under
 its `## Commands` (or `## Tasks`) heading are commands. To keep each command
@@ -195,7 +221,7 @@ Files next to the skill are reached through `$WASK_DIR`, by linking a script
 with `@scripts/check.py`, or by setting `dir: file` so scripts run in the
 skill's folder. [examples/skill](examples/skill) shows all three.
 
-### Frontmatter
+### Settings
 
 `name` and `description` are used for help. Settings go under `wask:` (or, to
 stay strictly within the skills spec, as `metadata: { wask.prefix: "task:" }`).
@@ -208,7 +234,9 @@ wask:
   dir: file                  # cwd (default) or file: where scripts run
   section: Commands          # which heading holds the commands; "*" for all
   prefix: "task:"            # or: only headings starting with this are commands
-  mask-compat: true          # also export $MASK and $MASKFILE_DIR
+  mask-compat: true          # give scripts the environment mask would
+  requires:                  # checked before a command runs
+    python: ">=3.11"
   env:
     NOTES_FORMAT: markdown
   runners:
@@ -219,6 +247,92 @@ wask:
 
 An imported file inherits the settings of the file that imports it (except
 `section` and `prefix`) and can override them for its own commands.
+
+Settings can also sit in the text, in a `yaml` block marked `wask`. It takes the
+same keys (minus `section` and `prefix`). Under a command it applies to that
+command and its subcommands; anywhere else, such as under a `## Configuration`
+heading, it applies to the whole file:
+
+````markdown
+## Configuration
+
+```yaml wask
+requires:
+  python: ">=3.11"
+```
+
+## Commands
+
+### bundle
+
+```yaml wask
+requires:
+  node: "22"
+  jq:
+```
+
+```js
+console.log("bundling")
+```
+````
+
+### Tool versions
+
+`requires` names the tools a command needs. If one is missing or has the wrong
+version, the command does not start, and all the problems are listed at once:
+
+```text
+$ wask bundle
+wask: `bundle` did not run because its requirements are not met:
+    jq: `jq` is not installed or not on PATH
+    node 22: `node --version` reports 20.11.1
+```
+
+| Value | Accepts |
+| --- | --- |
+| `">=3.11"` | 3.11 or newer; also `>`, `<=`, `<` |
+| `"3.12"` | Any 3.12 |
+| `"3.12.4"` | Exactly that |
+| `">=20, <23"` | Both |
+| empty or `"*"` | Any version, as long as it is installed |
+
+Quote these: to YAML a bare `>` means something else.
+
+Any program can be listed. wask asks it for `--version` and takes the first
+version number it prints. For a tool that answers to something else, say what:
+
+```yaml
+wask:
+  requires:
+    postgres: ">=15"
+  version-commands:
+    postgres: psql --version
+```
+
+`requires` checks a version; a runner can *provide* it. `{version}` in a runner
+is replaced by what `requires` asks for in that language, and the runner is only
+used where a version is asked for. With this in your global config, every skill
+that says `python: "3.12"` gets exactly that, installed or not:
+
+```yaml
+runners:
+  py: uv run --python {version} python -c {script}
+```
+
+### Adding a language
+
+A runner is one line: the language as written on the code block, and the
+command that runs it. `{script}` is the source and `{file}` a temporary file with
+it. The line is split at spaces and not run by a shell, so quotes and `$VARS` do
+nothing in it.
+
+```yaml
+wask:
+  runners:
+    ts: deno run
+    sql: psql -f {file}
+    r: Rscript -e {script}
+```
 
 ## Dynamic context
 
@@ -252,11 +366,11 @@ Approved context commands are kept in a `permissions` file beside it.
 `wask --introspect` prints the command tree as JSON. For each command it has
 the name, description, a ready-to-run `usage` line, the `file` and `line` of its
 heading, its arguments and options with the environment variable each one
-sets, the script, and `error`: why it cannot run (an ambiguous script), or
+sets, the tools it `requires`, the script, and `error`: why it cannot run (an ambiguous script), or
 `null`.
 
-Errors go to stderr. Bad usage, including an unknown or ambiguous command,
-exits with 2. Otherwise the exit code is the script's own. Nothing prompts
+Errors go to stderr. Bad usage, including an unknown or ambiguous command or an
+unmet requirement, exits with 2. Otherwise the exit code is the script's own. Nothing prompts
 unless stdin and stderr are a terminal.
 
 ## Development
